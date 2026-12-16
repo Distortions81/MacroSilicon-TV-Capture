@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin
+fail() {
+    echo "$1" >&2
+    if [[ ! -t 0 ]]; then
+        /usr/bin/python3 - "$1" <<'PYTHON'
+import gi, sys
+gi.require_version("Gtk","3.0")
+from gi.repository import Gtk
+dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.CLOSE, text="SD Capture")
+dialog.format_secondary_text(sys.argv[1])
+dialog.run()
+PYTHON
+    fi
+    exit 1
+}
+exec 9>"${XDG_RUNTIME_DIR:?}/sd-grabber.lock"
+flock -n 9 || fail 'SD Capture is already running.'
+shopt -s nullglob
+devices=()
+for dev in /sys/bus/usb/devices/*; do
+    [[ -r $dev/idVendor && -r $dev/idProduct ]] || continue
+    [[ $(<"$dev/idVendor") == 534d && $(<"$dev/idProduct") == 0021 ]] || continue
+    [[ -r $dev/product && $(<"$dev/product") == 'AV TO USB2.0' ]] || continue
+    devices+=("$dev")
+done
+(( ${#devices[@]} == 1 )) || fail 'Connect exactly one MacroSilicon AV TO USB2.0 grabber.'
+sys=${devices[0]}
+for node in "$sys":1.0/video4linux/video*; do
+    if fuser "/dev/${node##*/}" >/dev/null 2>&1; then fail 'Close other capture software first.'; fi
+done
+bus=$(cat "$sys/busnum")
+num=$(cat "$sys/devnum")
+printf -v usb '/dev/bus/usb/%03d/%03d' "$bus" "$num"
+if [[ ! -w $usb ]]; then
+    echo 'Granting your account access to the grabber until it is unplugged.' >&2
+    if [[ -t 0 ]]; then auth=sudo; else auth=pkexec; fi
+    "$auth" /usr/bin/setfacl -m "u:$UID:rw" "$usb" || fail 'Could not grant access to the USB grabber. Try sd-preview from a terminal.'
+fi
+audio=$(pactl list short sources 2>/dev/null | awk '$2 ~ /^alsa_input[.]usb-MACROSILICON_AV_TO_USB2[.]0_.*[.]analog-stereo$/ {print $2; exit}' || true)
+"$HOME/.local/share/sd-grabber/stream" "$bus" "$num" |
+    /usr/bin/python3 "$HOME/.local/share/sd-grabber/preview.py" "$audio" "${1:-}" || fail "Capture stopped. Check the USB connection and try again."
